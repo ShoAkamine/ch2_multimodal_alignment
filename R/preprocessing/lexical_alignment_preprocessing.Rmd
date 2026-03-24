@@ -1,0 +1,150 @@
+---
+title: "[Preprocessing] Lexical alignment"
+date: "Last updated: `r Sys.Date()`"
+output: 
+  html_notebook:
+    toc: yes
+    toc_float: yes
+    df_print: paged
+editor_options: 
+  markdown: 
+    wrap: sentence #Wrap texts in code cells
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+```
+
+## Preprocessing of presentation logs
+#### merge all the txt files and export as a tsv file
+```{r}
+log_files = list.files("data/presentation_logs")
+log_files = log_files[str_sub(log_files, 1, 1) %in% c("0", "1", "2")]
+
+count = 0
+
+for (f in log_files){
+  f_path = paste0("data/presentation_logs/", f)
+  df_temp = read.delim(f_path, skip = 4, sep = "\t") %>% 
+    mutate(pair = paste0("pair", str_sub(f, 1, 2)),
+           trial_n = TrialNr %% 16) #%% returns remainder of the division
+  
+  df_temp$trial_n[df_temp$trial_n == "0"] = "16"
+  df_temp$Participant = with(df_temp,
+                             ifelse(Participant == "1", "A",
+                                    ifelse(Participant == "2", "B", NA)))
+  
+  
+  if (count == 0){
+    df_trial = df_temp
+  }else{
+    df_trial = rbind(df_trial, df_temp)
+  }
+  
+  count = count + 1
+}
+
+write_tsv(df_trial, "data/presentation_logs_merged.txt")
+```
+
+
+#### Extract trial information and export it as a csv file
+```{r}
+df_trial_info = df_trial %>% 
+  mutate(trial = paste(BlockNr, trial_n, sep = "_")) %>% 
+  select(pair, trial, Target.item, RT) %>% 
+  rename(target = Target.item,
+         duration = RT)
+
+write_csv(df_trial_info, "data/trial_duration.csv")
+```
+
+
+## Preprocessing of trial information from ELAN annotations
+```{r}
+df_trial_info = read_tsv("data/trial_info.txt", col_types = c(trial = "c")) %>% 
+  mutate(trial = str_replace_all(trial, "[.]", "_"),
+         pair = str_sub(File, 1, 6)) %>% 
+  rename(begin = "Begin Time - msec",
+         end = "End Time - msec",
+         duration_ms = "Duration - msec") %>% 
+  select(pair, round, trial, begin, end, duration_ms, director, accuracy, target)
+
+write_csv(df_trial_info, "data/trial_info_elan.csv")
+```
+
+
+
+## Preprocessing of gesture data
+```{r, warning=FALSE}
+df_full <- read.csv("data/elan_annotation_clean.csv", stringsAsFactors = TRUE)
+df_gest_align <- read.csv("data/elan_annotation_gestural_alignment.csv", stringsAsFactors = TRUE)
+
+chr_cols_full = c("A_speech", "A_speech_eng", "B_speech", "B_speech_eng")
+chr_cols_gesture = c("A_speech_1", "A_speech_eng_1", "B_speech_1", "B_speech_eng_1",
+                     "A_speech_2", "A_speech_eng_2", "B_speech_2", "B_speech_eng_2")
+
+fct_cols_full = c("trial", "target")
+fct_cols_gesture = c("trial_1", "target_1", "trial_2", "target_2")
+
+df_full %>% mutate(across(chr_cols_full, as.character),
+                  across(fct_cols_full, as.factor))
+df_gest_align %>% mutate(across(chr_cols_gesture, as.character),
+                     across(fct_cols_gesture, as.factor))
+
+df_full = tibble(df_full)
+df_gest_align = tibble(df_gest_align)
+
+# print(paste("The dataframe ", "df_full has ", nrow(df_full), " rows."))
+# print(paste("The dataframe ", "df_gest_align has ", nrow(df_gest_align), " rows."))
+# print("===========================================================")
+# 
+# 
+# df_full %>% select(-chr_cols_full) %>% summary()
+# print("===========================================================")
+# df_gest_align %>% select(-chr_cols_gesture) %>% summary()
+```
+
+#### Inspection of data
+```{r, warning=FALSE}
+### Number of pairs
+pair_full = unique(df_full$pair)
+pair_gest_align = unique(df_gest_align$pair)
+
+missing_pairs = pair_full[!(pair_full %in% pair_gest_align)]
+missing_pairs
+
+
+### Number of iconic gestures for each speaker
+df_full$speaker = with(df_full,
+                       ifelse(!A_gesture_referent == "", "A",
+                              ifelse(!B_gesture_referent == "", "B", NA)))
+
+df_full$speaker = as.factor(df_full$speaker)
+
+iconic_by_speaker = df_full %>% 
+  group_by(pair, speaker) %>% 
+  summarize(count = n()) %>% 
+  complete(speaker, fill = list(count = 0)) %>% 
+  ungroup()
+
+iconic_by_speaker
+```
+pair 10, 18, and 21 have no gestural alignment.
+pair10 A and pair18 A produced no gesture. pair21 A produced only 1 iconic gesture. <-- Confirmed with videos.
+
+#### Final preprocessing
+```{r}
+df_full = df_full %>% 
+  mutate(participant = as.factor(paste(pair, speaker, sep = "_")))
+
+df_gest_align = df_gest_align %>% 
+  mutate(participant_2 = as.factor(paste(pair, speaker_2, sep = "_")))
+```
+
+#### Export as csv
+```{r}
+write_csv(df_full, "data/all_icon_gestures.csv")
+write_csv(df_gest_align, "data/gest_alignment.csv")
+```
+

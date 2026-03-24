@@ -1,0 +1,733 @@
+---
+title: "Multimodal alignment analysis"
+date: "Last updated: `r Sys.Date()`"
+output: 
+  html_document:
+    theme: cosmo
+    highlight: pygments
+    toc: true
+    toc_float: true
+    df_print: paged
+    code-tools: true
+    code-fold: true
+    css: styles.css
+editor_options: 
+  markdown: 
+    wrap: sentence #Wrap texts in code cells
+---
+
+<style>
+h1, .h1, h2, .h2, h3, .h3 {
+  font-weight: bold;
+}
+</style>
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(plotly)
+library(ggtext)
+library(plotrix) #std.error()
+library(scales) #percent()
+library(lme4)
+library(glmmTMB)
+library(performance) #check_model()
+library(sjPlot) #plot_model()
+library(MuMIn) #r.squaredGLMM())
+library(jtools) #summ()
+library(patchwork) #for combined plots
+library(ggeffects) #ggemmeans()
+library(xtable) #for latex style table
+library(ppcor) #partial correlation
+
+select <- dplyr::select #to avoid conflict with select() in dplyr and plotly
+```
+
+## Data wrangling
+### Load data
+```{r, message=FALSE, warning=FALSE}
+df_full = read.csv("data/all_icon_gestures.csv", stringsAsFactors = TRUE) %>% 
+  select(pair:trial, target, speaker, participant)
+
+df_gest_align = read.csv("data/gest_alignment.csv", stringsAsFactors = TRUE) %>%
+  rename(target = target_2,
+         round = round_2,
+         trial = trial_2) %>%
+  select(pair, round, trial, target, referent, begin_time_1, begin_time_2)
+
+df_lex_align = read.csv("data/lexical_alignment.csv", stringsAsFactors = TRUE) %>% 
+  filter(pair != "pair19") %>%  #remove pair19 because no consent was given to use the data
+  mutate(round = as.factor(paste0("R", round_2))) %>%
+  arrange(pair, round) %>%
+  select(pair, round, target)
+
+df_trial_info = read.csv("data/trial_info_elan.csv", stringsAsFactors = TRUE) %>% 
+  mutate(duration_s = duration_ms / 1000,
+         duration_m = duration_s / 60) %>% 
+  select(-duration, -director, -accuracy) %>% 
+  rename(begin_trial = begin, end_trial = end,
+         trial_duration_ms = duration_ms, trial_duration_s = duration_s, trial_duration_m = duration_m)
+```
+
+### Add pairs with no gestural alignment
+Here, we will add pairs with no gestural alignment to the data frame. This is to ensure that the data frame contains all pairs and rounds, even if there is no gestural alignment in a particular round. This is important for later calculation of mean and standard error.
+
+Let's first check which pairs and trials are missing in the data frame.
+
+#### Check missing pairs and trials
+```{r}
+print(paste0("Number of pairs in the dataset (should be 19): ", n_distinct(df_gest_align$pair)))
+unique(df_gest_align$pair)
+
+print(paste0("Number of trials in the dataset (should be 96): ", n_distinct(df_gest_align$trial)))
+sort(unique(df_gest_align$trial), ascending = TRUE)
+```
+
+We found that (i)pairs 10 and 18 and (ii) trial 1_5 are missing in the data frame.
+Let's add these pairs and trials to the data frame.
+
+```{r}
+### add empty rows for missing pairs
+missing_pairs = as.factor(c("pair10", "pair18"))
+
+df_gest_align = df_gest_align %>% 
+  bind_rows(., data.frame(pair = missing_pairs, count = 0)) %>% 
+  arrange(pair)
+
+### add empty rows for missing trials
+missing_trials = as.factor(c("1_5"))
+
+df_gest_align = df_gest_align %>% 
+  bind_rows(., data.frame(trial = missing_trials, count = 0)) %>% 
+  arrange(trial)
+```
+
+### Demographics and trial info
+```{r, message=F}
+trial_info_pair = df_trial_info %>% 
+  group_by(pair) %>% 
+  summarize(total_ms = sum(trial_duration_ms),
+            total_s = total_ms / 1000,
+            total_m = total_s / 60,
+            mean_trial_duration_ms = mean(trial_duration_ms),
+            mean_trial_duration_s = mean(trial_duration_s),
+            mean_trial_duration_m = mean(trial_duration_m),
+            # number of words
+            num_words_A = sum(num_words_A),
+            num_words_B = sum(num_words_B),
+            num_words_total = sum(num_words_AB),
+            mean_num_words = mean(num_words_AB),
+            num_words_per_min_A = num_words_A / total_m,
+            num_words_per_min_B = num_words_B / total_m,
+            num_words_per_min = num_words_total / total_m,
+            # number of tokens
+            num_tokens_A = sum(num_tokens_A),
+            num_tokens_B = sum(num_tokens_B),
+            num_tokens_total = sum(num_tokens_AB),
+            mean_num_tokens = mean(num_tokens_AB),
+            num_tokens_per_min_A = num_tokens_A / total_m,
+            num_tokens_per_min_B = num_tokens_B / total_m,
+            num_tokens_per_min = num_tokens_total / total_m,
+            # number of content words
+            num_content_A = sum(num_content_words_A),
+            num_content_B = sum(num_content_words_B),
+            num_content_total = sum(num_content_words_AB),
+            mean_num_content = mean(num_content_words_AB),
+            num_content_per_min_A = num_content_A / total_m,
+            num_content_per_min_B = num_content_B / total_m,
+            num_content_per_min = num_content_total / total_m,
+            # number of trials
+            trial_n = n())
+# summary(trial_info_pair)
+
+trial_info_pair_round = df_trial_info %>% 
+  group_by(pair, round) %>%
+  summarize(total_ms = sum(trial_duration_ms),
+            total_s = total_ms / 1000,
+            total_m = total_s / 60,
+            mean_trial_duration_ms = mean(trial_duration_ms),
+            mean_trial_duration_s = mean(trial_duration_s),
+            mean_trial_duration_m = mean(trial_duration_m),
+            # number of words
+            num_words_A = sum(num_words_A),
+            num_words_B = sum(num_words_B),
+            num_words_total = sum(num_words_AB),
+            mean_num_words = mean(num_words_AB),
+            num_words_per_min_A = num_words_A / total_m,
+            num_words_per_min_B = num_words_B / total_m,
+            num_words_per_min = num_words_total / total_m,
+            # number of tokens
+            num_tokens_A = sum(num_tokens_A),
+            num_tokens_B = sum(num_tokens_B),
+            num_tokens_total = sum(num_tokens_AB),
+            mean_num_tokens = mean(num_tokens_AB),
+            num_tokens_per_min_A = num_tokens_A / total_m,
+            num_tokens_per_min_B = num_tokens_B / total_m,
+            num_tokens_per_min = num_tokens_total / total_m,
+            # number of content words
+            num_content_A = sum(num_content_words_A),
+            num_content_B = sum(num_content_words_B),
+            num_content_total = sum(num_content_words_AB),
+            mean_num_content = mean(num_content_words_AB),
+            num_content_per_min_A = num_content_A / total_m,
+            num_content_per_min_B = num_content_B / total_m,
+            num_content_per_min = num_content_total / total_m,
+            # number of trials
+            trial_n = n())
+# summary(trial_info_round)
+
+trial_info_item_round = df_trial_info %>% 
+  group_by(target, round) %>%
+  summarize(total_ms = sum(trial_duration_ms),
+            total_s = total_ms / 1000,
+            total_m = total_s / 60,
+            mean_trial_duration_ms = mean(trial_duration_ms),
+            mean_trial_duration_s = mean(trial_duration_s),
+            mean_trial_duration_m = mean(trial_duration_m),
+            # number of words
+            num_words_A = sum(num_words_A),
+            num_words_B = sum(num_words_B),
+            num_words_total = sum(num_words_AB),
+            mean_num_words = mean(num_words_AB),
+            num_words_per_min_A = num_words_A / total_m,
+            num_words_per_min_B = num_words_B / total_m,
+            num_words_per_min = num_words_total / total_m,
+            # number of tokens
+            num_tokens_A = sum(num_tokens_A),
+            num_tokens_B = sum(num_tokens_B),
+            num_tokens_total = sum(num_tokens_AB),
+            mean_num_tokens = mean(num_tokens_AB),
+            num_tokens_per_min_A = num_tokens_A / total_m,
+            num_tokens_per_min_B = num_tokens_B / total_m,
+            num_tokens_per_min = num_tokens_total / total_m,
+            # number of content words
+            num_content_A = sum(num_content_words_A),
+            num_content_B = sum(num_content_words_B),
+            num_content_total = sum(num_content_words_AB),
+            mean_num_content = mean(num_content_words_AB),
+            num_content_per_min_A = num_content_A / total_m,
+            num_content_per_min_B = num_content_B / total_m,
+            num_content_per_min = num_content_total / total_m,
+            # number of trials
+            trial_n = n())
+
+# mean duration, number of words, tokens, and content words are per trial in each round
+trial_info_round = df_trial_info %>% 
+  group_by(round) %>% 
+  summarize(total_ms = sum(trial_duration_ms),
+            total_s = total_ms / 1000,
+            total_m = total_s / 60,
+            mean_trial_duration_ms = mean(trial_duration_ms),
+            mean_trial_duration_s = mean(trial_duration_s),
+            mean_trial_duration_m = mean(trial_duration_m),
+            sd_trial_duration_m = sd(trial_duration_m),
+            # number of words
+            num_words_A = sum(num_words_A),
+            num_words_B = sum(num_words_B),
+            num_words_total = sum(num_words_AB),
+            mean_num_words = mean(num_words_AB),
+            sd_num_words = sd(num_words_AB),
+            num_words_per_min_A = num_words_A / total_m,
+            num_words_per_min_B = num_words_B / total_m,
+            num_words_per_min = num_words_total / total_m,
+            # number of tokens
+            num_tokens_A = sum(num_tokens_A),
+            num_tokens_B = sum(num_tokens_B),
+            num_tokens_total = sum(num_tokens_AB),
+            mean_num_tokens = mean(num_tokens_AB),
+            sd_num_tokens = sd(num_tokens_AB),
+            num_tokens_per_min_A = num_tokens_A / total_m,
+            num_tokens_per_min_B = num_tokens_B / total_m,
+            num_tokens_per_min = num_tokens_total / total_m,
+            # number of content words
+            num_content_A = sum(num_content_words_A),
+            num_content_B = sum(num_content_words_B),
+            num_content_total = sum(num_content_words_AB),
+            mean_num_content = mean(num_content_words_AB),
+            sd_num_content = sd(num_content_words_AB),
+            num_content_per_min_A = num_content_A / total_m,
+            num_content_per_min_B = num_content_B / total_m,
+            num_content_per_min = num_content_total / total_m,
+            # number of trials
+            trial_n = n()) %>% 
+  ungroup()
+
+trial_info_round
+
+trial_info_round_per_pair = trial_info_pair_round %>% 
+  group_by(round) %>% 
+  summarize(m_total = sum(total_m),
+            mean_duration_m = mean(total_m),
+            sd_duration_m = sd(total_m),
+            # number of words
+            total_num_words = sum(num_words_total),
+            mean_num_words = mean(num_words_total),
+            sd_num_words = sd(num_words_total),
+            # number of tokens
+            total_num_tokens = sum(num_tokens_total),
+            mean_num_tokens = mean(num_tokens_total),
+            sd_num_tokens = sd(num_tokens_total),
+            # number of content words
+            total_num_content = sum(num_content_total),
+            mean_num_content = mean(num_content_total),
+            sd_num_content = sd(num_content_total),
+            trial_n = sum(trial_n)) %>% 
+  ungroup()
+
+trial_info_round_per_pair
+xtable(trial_info_round_per_pair, type = "latex")
+```
+
+### Merge lexical alignment data with trial info
+```{r, message=F}
+df_lex_align = df_lex_align %>% 
+  left_join(., df_trial_info,
+            by = c("pair", "target", "round"))
+
+### check if the data is merged correctly and no NA has been produced for trial_1 and _2
+sum(is.na(df_lex_align$trial_1))
+sum(is.na(df_lex_align$trial_2))
+```
+
+
+## Summarize the data
+### Gestural alignment
+```{r}
+### grouped by pair
+# insert rows where count = 0 (group_by & summarize simply drops such rows, which will affect later calculation)
+gest_align_by_pair_trial = df_gest_align %>% 
+  group_by(pair, trial) %>% 
+  summarize(count = n()) %>% 
+  complete(trial, fill = list(count = 0)) %>% 
+  ungroup() %>%
+  left_join(., df_trial_info,
+            by = c("pair", "trial")) %>% 
+  arrange(pair, trial) %>% 
+  filter(!is.na(trial))
+
+gest_align_by_pair_round = gest_align_by_pair_trial %>% 
+  group_by(pair, round) %>% 
+  summarize(count = sum(count)) %>%
+  ungroup() %>%
+  left_join(., trial_info_pair_round,
+            by = join_by(pair, round)) %>% 
+  mutate(count_per_minute = count / total_m,
+         count_per_100words = count / (num_words_total / 100)) %>% 
+  arrange(pair, round) %>% 
+  filter(!is.na(round))
+
+gest_align_mean_by_round = gest_align_by_pair_round %>% 
+  group_by(round) %>% 
+  summarize(mean = mean(count, na.rm = FALSE), 
+            sd = sd(count, na.rm = FALSE),
+            se = std.error(count, na.rm = FALSE),
+            count = sum(count),
+            round_count = n(),
+            lower_ci = mean - qt(1 - (0.05 / 2), round_count - 1) * se,
+            upper_ci = mean + qt(1 - (0.05 / 2), round_count - 1) * se,
+            # count per minute
+            mean_count_per_minute = mean(count_per_minute),
+            sd_count_per_minute = sd(count_per_minute),
+            se_count_per_minute = std.error(count_per_minute),
+            lower_ci_count_per_minute = mean_count_per_minute - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+            upper_ci_count_per_minute = mean_count_per_minute + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+            # count per 100 words
+            mean_count_per_100words = mean(count_per_100words),
+            sd_count_per_100words = sd(count_per_100words),
+            se_count_per_100words = std.error(count_per_100words),
+            lower_ci_count_per_100words = 
+              mean_count_per_100words - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words,
+            upper_ci_count_per_100words = 
+              mean_count_per_100words + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words) %>%
+  ungroup()
+
+gest_align_mean_by_round
+
+
+# ### grouped by Fribbles
+# gest_align_by_item_round = df_gest_align %>% 
+#   group_by(target, round) %>% 
+#   summarize(count = n()) %>%
+#   complete(round, fill = list(count = 0)) %>% 
+#   ungroup() %>%
+#   left_join(., trial_info_item_round,
+#             by = join_by(target, round)) %>% 
+#   mutate(count_per_minute = count / total_m,
+#          count_per_100words = count / (num_words_total / 100)) %>% 
+#   arrange(target, round) %>% 
+#   filter(!is.na(round) & !is.na(target))
+# 
+# gest_align_mean_by_round_item = gest_align_by_item_round %>% 
+#   group_by(round) %>% 
+#   summarize(mean = mean(count, na.rm = FALSE), 
+#             sd = sd(count, na.rm = FALSE),
+#             se = std.error(count, na.rm = FALSE),
+#             count = sum(count),
+#             round_count = n(),
+#             lower_ci = mean - qt(1 - (0.05 / 2), round_count - 1) * se,
+#             upper_ci = mean + qt(1 - (0.05 / 2), round_count - 1) * se,
+#             # count per minute
+#             mean_count_per_minute = mean(count_per_minute),
+#             sd_count_per_minute = sd(count_per_minute),
+#             se_count_per_minute = std.error(count_per_minute),
+#             lower_ci_count_per_minute = mean_count_per_minute - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+#             upper_ci_count_per_minute = mean_count_per_minute + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+#             # count per 100 words
+#             mean_count_per_100words = mean(count_per_100words),
+#             sd_count_per_100words = sd(count_per_100words),
+#             se_count_per_100words = std.error(count_per_100words),
+#             lower_ci_count_per_100words = 
+#               mean_count_per_100words - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words,
+#             upper_ci_count_per_100words = 
+#               mean_count_per_100words + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words) %>%
+#   ungroup()
+# 
+# gest_align_mean_by_round_item
+```
+
+### Lexical alignment
+```{r}
+lex_align_by_pair_trial = df_lex_align %>% 
+  group_by(pair, trial) %>% 
+  summarize(count = n()) %>% 
+  complete(trial, fill = list(count = 0)) %>% 
+  ungroup() %>%
+  left_join(., df_trial_info,
+            by = c("pair", "trial")) %>% 
+  arrange(pair, trial) %>% 
+  filter(!is.na(trial))
+
+# insert rows where count = 0 (group_by & summarize simply drops such rows, which will affect later calculation)
+lex_align_by_pair = lex_align_by_pair_trial %>% 
+  group_by(pair, round) %>% 
+  summarize(count = sum(count)) %>% 
+  complete(round, fill = list(count = 0)) %>% 
+  ungroup() %>% 
+  left_join(., trial_info_pair_round,
+            by = join_by(pair, round)) %>% 
+  mutate(count_per_minute = count / total_m,
+         count_per_100words = count / (num_words_total / 100))
+
+lex_align_by_round = lex_align_by_pair %>% 
+  group_by(round) %>% 
+  summarize(mean = mean(count, na.rm = FALSE), 
+            sd = sd(count, na.rm = FALSE),
+            se = std.error(count, na.rm = FALSE),
+            count = sum(count),
+            round_count = n(),
+            lower_ci = mean - qt(1 - (0.05 / 2), round_count - 1) * se,
+            upper_ci = mean + qt(1 - (0.05 / 2), round_count - 1) * se,
+            # count per minute
+            mean_count_per_minute = mean(count_per_minute),
+            sd_count_per_minute = sd(count_per_minute),
+            se_count_per_minute = std.error(count_per_minute),
+            lower_ci_count_per_minute = mean_count_per_minute - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+            upper_ci_count_per_minute = mean_count_per_minute + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_minute,
+            # count per 100 words
+            mean_count_per_100words = mean(count_per_100words),
+            sd_count_per_100words = sd(count_per_100words),
+            se_count_per_100words = std.error(count_per_100words),
+            lower_ci_count_per_100words = 
+              mean_count_per_100words - qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words,
+            upper_ci_count_per_100words = 
+              mean_count_per_100words + qt(1 - (0.05 / 2), round_count - 1) * se_count_per_100words) %>% 
+  ungroup()
+
+lex_align_by_round
+```
+
+## Data visualization
+### Combine lexical and gesture alignment plots
+#### Offset: duration
+```{r}
+p_lex_align_rain_offset_dur <- ggplot(lex_align_by_pair,
+                                     aes(x = round, y = count_per_minute)) +
+  ggdist::stat_halfeye(adjust = 1, width = 0.6, .width = 0,
+                       point_color = NA, alpha = 0.6) +
+  geom_jitter(aes(x = stage(start = round, after_scale = x - 0.15),
+                  color = pair), 
+              size = 0.3, alpha = 0.7, width = 0.07, height = 0) +
+  geom_boxplot(width = .2,
+               outlier.shape = NA, alpha = 0.7) +
+  geom_point(data = lex_align_by_round, 
+             aes(y = mean_count_per_minute), 
+             shape = 4) +
+  labs(x="Round", 
+       y="Mean lexical alignment rate") +
+  scale_y_continuous(limits = c(0, 18.5)) +
+  theme_classic(base_size = 15) +
+  theme(axis.text.x = element_text(colour = "black", size = 14),
+        axis.text.y = element_text(colour = "black", size = 14),
+        axis.title = element_text(size = 14, face = 'bold'),
+        axis.title.x = element_text(vjust = -2),
+        axis.title.y = element_text(vjust = 2),
+        legend.position = "none",
+        strip.text = element_text(size = 15, face = 'bold'),
+        plot.margin = unit(c(1.1,1.1,1.1,1.1), "lines"))
+
+p_lex_align_rain_offset_dur
+```
+
+```{r}
+p_gestonly_rain_offset_dur <- ggplot(gest_align_by_pair_round,
+                                     aes(x = round, y = count_per_minute)) +
+  ggdist::stat_halfeye(adjust = 1, width = 1, .width = 0,
+                       point_color = NA, alpha = 0.6) +
+  geom_jitter(aes(x = stage(start = round, after_scale = x - 0.15),
+                  color = pair), 
+              size = 0.3, alpha = 0.7, width = 0.07, height = 0) +
+  geom_boxplot(width = .2,
+               outlier.shape = NA, alpha = 0.7) +
+  geom_point(data = gest_align_mean_by_round, 
+             aes(y = mean_count_per_minute), 
+             shape = 4) +
+  labs(x="Round", 
+       y="Mean gestural alignment rate") +
+  scale_y_continuous(limits = c(0, 18.5)) +
+  theme_classic(base_size = 15) +
+  theme(axis.text.x = element_text(colour = "black", size = 14),
+        axis.text.y = element_text(colour = "black", size = 14),
+        axis.title = element_text(size = 14, face = 'bold'),
+        axis.title.x = element_text(vjust = -2),
+        axis.title.y = element_text(vjust = 2),
+        legend.position = "none",
+        strip.text = element_text(size = 15, face = 'bold'),
+        plot.margin = unit(c(1.1,1.1,1.1,1.1), "lines"))
+
+p_gestonly_rain_offset_dur
+```
+
+```{r, include = FALSE}
+combined_p = p_lex_align_rain_offset_dur + p_gestonly_rain_offset_dur + plot_layout(widths = c(5, 5))
+combined_p[[2]] = combined_p[[2]]
+
+pdf(file="figures/alignment_rate_combined.pdf", width=10, height=4)
+combined_p
+dev.off()
+```
+
+<br>
+
+#### Offset: 100 words
+```{r}
+p_lex_align_rain_offset_100words <- ggplot(lex_align_by_pair,
+                                         aes(x = round, y = count_per_100words)) +
+  ggdist::stat_halfeye(adjust = 1, width = 0.6, .width = 0,
+                       point_color = NA, alpha = 0.6) +
+  geom_jitter(aes(x = stage(start = round, after_scale = x - 0.2),
+                  color = pair), 
+              size = 0.3, alpha = 0.7, width = 0.07, height = 0) +
+  geom_boxplot(width = .2,
+               outlier.shape = NA, alpha = 0.7) +
+  geom_point(data = lex_align_by_round, 
+             aes(y = mean_count_per_100words), 
+             shape = 4) +
+  labs(x="Round", 
+       y="Mean lexical alignment rate") +
+  scale_y_continuous(limits = c(0, 13),
+                     breaks = seq(0, 12, 2)) +
+  theme_classic(base_size = 15) +
+  theme(axis.text.x = element_text(colour = "black", size = 14),
+        axis.text.y = element_text(colour = "black", size = 14),
+        axis.title = element_text(size = 14, face = 'bold'),
+        axis.title.x = element_text(vjust = -2),
+        axis.title.y = element_text(vjust = 2),
+        legend.position = "none",
+        strip.text = element_text(size = 15, face = 'bold'),
+        plot.margin = unit(c(1.1,1.1,1.1,1.1), "lines"))
+
+
+p_gestonly_rain_offset_100words <- ggplot(gest_align_by_pair_round,
+                                          aes(x = round, y = count_per_100words)) +
+  ggdist::stat_halfeye(adjust = 1, width = 1, .width = 0,
+                       point_color = NA, alpha = 0.6) +
+  geom_jitter(aes(x = stage(start = round, after_scale = x - 0.2),
+                  color = pair), 
+              size = 0.3, alpha = 0.7, width = 0.07, height = 0) +
+  geom_boxplot(width = .2,
+               outlier.shape = NA, alpha = 0.7) +
+  geom_point(data = gest_align_mean_by_round, 
+             aes(y = mean_count_per_100words), 
+             shape = 4) +
+  labs(x="Round", 
+       y="Mean gestural alignment rate") +
+  scale_y_continuous(limits = c(0, 13),
+                     breaks = seq(0, 12, 2)) +
+  theme_classic(base_size = 15) +
+  theme(axis.text.x = element_text(colour = "black", size = 14),
+        axis.text.y = element_text(colour = "black", size = 14),
+        axis.title = element_text(size = 14, face = 'bold'),
+        axis.title.x = element_text(vjust = -2),
+        axis.title.y = element_text(vjust = 2),
+        legend.position = "none",
+        strip.text = element_text(size = 15, face = 'bold'),
+        plot.margin = unit(c(1.1,1.1,1.1,1.1), "lines"))
+```
+
+```{r, include = FALSE}
+combined_p = p_lex_align_rain_offset_100words + p_gestonly_rain_offset_100words + plot_layout(widths = c(5, 5))
+combined_p[[2]] = combined_p[[2]]
+
+pdf(file="figures/alignment_rate_100words_combined.pdf", width=10, height=4)
+combined_p
+dev.off()
+```
+
+
+## Modelling
+To investigate the association between lexical and gestural alignment, we will use zero-inflated Poisson regression and negative binomial regression. Unlike other regression models, we will not include offset variables. This is because although including offset variables were necessary to account for the different trial duration across rounds in the earlier analyses, the current analyses focus on the association between the number lexical and gestural alignment. As both lexical and gestural alignment are influenced by the trial duration, it is not necessary to include offset variables in the model.
+
+### Data preparation for modeling
+```{r, message=FALSE, warning=FALSE}
+### lexical alignment
+### the length needs to be 1824 (19 pairs * 96 trials)
+df_lex_align_posreg = df_lex_align %>%
+  group_by(pair, trial) %>%
+  summarize(align_count = n()) %>%
+  ungroup() %>%
+  complete(pair, trial, fill = list(align_count = 0)) %>% 
+  left_join(., df_trial_info) %>%
+  filter(!is.na(round)) %>%
+  mutate(speaker_A = paste0(str_sub(pair, 5, 6), "A"),
+         speaker_B = paste0(str_sub(pair, 5, 6), "B")) %>%
+  arrange(pair, trial)
+
+df_lex_align_posreg_pair_round = df_lex_align_posreg %>% 
+  group_by(pair, round) %>% 
+  summarize(align_count = sum(align_count, na.rm=TRUE),
+            trial_duration_m = sum(trial_duration_m) / 2) %>%
+  ungroup() %>% 
+  complete(pair, round, fill = list(align_count = 0)) %>% 
+  filter(!is.na(trial_duration_m))
+
+### gestural alignment
+### the length needs to be 1824 (19 pairs * 96 trials)
+df_gest_align_posreg = df_gest_align %>%
+  group_by(pair, trial) %>%
+  summarize(align_count = n()) %>%
+  ungroup() %>%
+  complete(pair, trial, fill = list(align_count = 0)) %>% 
+  left_join(., df_trial_info) %>%
+  filter(!is.na(round)) %>%
+  mutate(round = as.factor(paste0("R", str_sub(trial, 1, 1))),
+         speaker_A = paste0(str_sub(pair, 5, 6), "A"),
+         speaker_B = paste0(str_sub(pair, 5, 6), "B")) %>%
+  arrange(pair, trial)
+
+df_gest_align_posreg_pair_round = df_gest_align_posreg %>% 
+  group_by(pair, round) %>% 
+  summarize(align_count = sum(align_count, na.rm=TRUE),
+            trial_duration_m = sum(trial_duration_m) / 2) %>%
+  ungroup() %>% 
+  complete(pair, round, fill = list(align_count = 0)) %>% 
+  filter(!is.na(trial_duration_m))
+```
+
+### Merge lexical and gestural alignment data
+```{r, message=FALSE, warning=FALSE}
+df_lex_align_posreg = df_lex_align_posreg %>% 
+    mutate(pair = as.factor(pair),
+           align_count_lex = align_count) %>% 
+    select(-align_count)
+
+df_gest_align_posreg = df_gest_align_posreg %>%
+    mutate(align_count_gest = align_count) %>% 
+    select(-align_count)
+
+df_align_posreg = left_join(df_lex_align_posreg, df_gest_align_posreg) %>% 
+    mutate(align_count_gest_m = align_count_gest / trial_duration_m,
+           align_count_lex_m = align_count_lex / trial_duration_m,
+           word_rate = num_words_AB / 100,
+           align_count_gest_100words = align_count_gest / word_rate,
+           align_count_lex_100words = align_count_lex / word_rate)
+```
+
+### Zero-inflated Poisson regression for multimodal alignment (offset for trial duration)
+Next, we will model the association between lexical and gestural alignment. Here, we use the alignment count instead of alignment rate. We will use zero-inflated Poisson regression to account for the excess zeros in the data.
+```{r} 
+m_assoc = glmmTMB(align_count_gest ~ align_count_lex + 
+                    (1|pair) + (1|target),
+                  data = df_align_posreg,
+                  ziformula = ~ 1,
+                  family = "poisson",
+                  control = glmmTMBControl(optimizer = optim, optArgs = list(method="L-BFGS-B")))
+summary(m_assoc)
+print(confint(m_assoc), digits = 4)
+```
+
+#### Check for overdispersion
+https://bbolker.github.io/mixedmodels-misc/glmmFAQ.html#overdispersion
+```{r}
+overdisp_fun <- function(model) {
+rdf <- df.residual(model)
+rp <- residuals(model,type="pearson")
+Pearson.chisq <- sum(rp^2)
+prat <- Pearson.chisq/rdf
+pval <- pchisq(Pearson.chisq, df=rdf, lower.tail=FALSE)
+c(chisq=Pearson.chisq,ratio=prat,rdf=rdf,p=pval)
+}
+
+overdisp_fun(m_assoc)
+```
+We didn't detect overdispersion detected.
+
+#### Model check
+```{r, fig.height=10, message=FALSE, warning=FALSE}
+check_model(m_assoc)
+```
+
+#### Compute R squared
+```{r}
+r.squaredGLMM(m_assoc)
+```
+
+### Partial correlation
+```{r}
+pcor.test(x = df_align_posreg$align_count_gest, y = df_align_posreg$align_count_lex,
+          z = df_align_posreg$word_rate, method = "pearson")
+```
+
+#### Visualize the model
+```{r}
+### plot random effects
+re_p = plot_model(m_assoc, type = "re",
+           show.values = TRUE, value.offset = .4, value.size = 3, dot.size = 1.5)
+re_p[[1]]
+re_p[[2]]
+
+### plot fixed effects
+pr = ggemmeans(m_assoc, 
+               terms = c("align_count_lex"))
+
+p_fixed = ggplot(df_align_posreg, 
+                 aes(x = align_count_lex, y = align_count_gest)) +
+    geom_jitter(aes(color = pair),
+               size = 0.5, alpha = 0.5, width = 0.1, height = 0.3) +
+    geom_ribbon(data = pr,
+                aes(x = x, ymin = conf.low, ymax = conf.high), 
+                alpha = 0.2, fill = "#00786A", inherit.aes = FALSE) +
+    geom_line(data = pr,
+              aes(x = x, y = predicted),
+              size = 1, color = "#00786A") +
+    labs(x = "Amount of lexical alignment per trial",
+         y = "Amount of gestural alignment per trial") +
+    theme_classic(base_size = 15) +
+    theme(axis.text.x = element_text(colour = "black", size = 14),
+          axis.text.y = element_text(colour = "black", size = 14),
+          axis.title = element_text(size = 14, face = 'bold'),
+          axis.title.x = element_text(vjust = -2),
+          axis.title.y = element_text(vjust = 2),
+          legend.position = "none",
+          strip.text = element_text(size = 15, face = 'bold'),
+          plot.margin = unit(c(1.1,1.1,1.1,1.1), "lines"))
+ggplotly(p_fixed)
+```
+
+```{r, include = FALSE}
+pdf(file="figures/lexical_gestural_corr.pdf", width=6, height=4)
+p_fixed
+dev.off()
+```
+
+
+
+

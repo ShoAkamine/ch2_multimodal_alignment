@@ -1,0 +1,221 @@
+---
+title: "[Preprocessing] Gestural alignment analysis"
+date: "Last updated: `r Sys.Date()`"
+output: 
+  html_document:
+    theme: cosmo
+    highlight: pygments
+    toc: true
+    toc_float: true
+    df_print: paged
+    code-tools: true
+    code-fold: true
+    css: styles.css
+editor_options: 
+  markdown: 
+    wrap: sentence #Wrap texts in code cells
+---
+
+<style>
+h1, .h1, h2, .h2, h3, .h3 {
+  font-weight: bold;
+}
+</style>
+
+```{r setup, include=FALSE}
+library(tidyverse)
+
+# set data folder paths
+preprocessing_data_dir = "data/"
+gest_align_data_dir = "../gestural_alignment/data/"
+lex_data_dir = "../lexical_alignment/data/"
+multi_data_dir = "../multimodal_alignment/data/"
+
+all_data_dirs = c(preprocessing_data_dir, gest_align_data_dir, lex_data_dir, multi_data_dir)
+gest_data_dirs = c(preprocessing_data_dir, gest_align_data_dir, multi_data_dir)
+```
+
+## Preprocessing of presentation logs
+#### merge all the txt files and export as a tsv file
+```{r}
+log_files = list.files("data/presentation_logs")
+log_files = log_files[str_sub(log_files, 1, 1) %in% c("0", "1", "2")] # exclude [not_analyzed] file and readme file
+
+count = 0
+
+for (f in log_files){
+  f_path = paste0("data/presentation_logs/", f)
+  df_temp = read.delim(f_path, skip = 4, sep = "\t") %>% 
+    mutate(pair = paste0("pair", str_sub(f, 1, 2)),
+           trial_n = TrialNr %% 16) #%% returns remainder of the division
+  
+  df_temp$trial_n[df_temp$trial_n == "0"] = "16"
+  df_temp$Participant = with(df_temp,
+                             ifelse(Participant == "1", "A",
+                                    ifelse(Participant == "2", "B", NA)))
+  
+  
+  if (count == 0){
+    df_trial = df_temp
+  }else{
+    df_trial = rbind(df_trial, df_temp)
+  }
+  
+  count = count + 1
+}
+
+### Replace the information for trial 1 in pair 08.
+### This is because the pair accidentally skipped trial 2, and the experiemnter restarted the task from trial 1.
+### This means that the participants did trail 1 twice, and we should take the first trial of trial 1 as the correct one.
+df_not_analyzed = read.delim("data/presentation_logs/[not_analyzed]08_logfile.txt", skip = 4, sep = "\t") %>% 
+  mutate(pair = "pair08",
+         trial_n = TrialNr %% 16) %>% 
+  mutate(trial_n = ifelse(trial_n == 0, 16, trial_n),
+         Participant = with(., ifelse(Participant == "1", "A",
+                                      ifelse(Participant == "2", "B", NA))))
+
+# replace the information for trial 1 in pair 08
+df_trial$RT[df_trial$pair == "pair08" & df_trial$BlockNr == 1 & df_trial$trial_n == 1] # check the current value
+df_trial$RT[df_trial$pair == "pair08" & df_trial$BlockNr == 1 & df_trial$trial_n == 1] = df_not_analyzed$RT[1] # replace the value
+df_trial$RT[df_trial$pair == "pair08" & df_trial$BlockNr == 1 & df_trial$trial_n == 1] # check the replaced value
+
+write_tsv(df_trial, "data/presentation_logs_merged.txt")
+```
+
+
+#### Extract trial information and export it as a csv file
+```{r}
+df_speech_trial = read_csv("data/num_words_per_trial.csv", col_types = c(trial = "c"))
+
+df_trial_info = df_trial %>% 
+  mutate(trial = paste(BlockNr, trial_n, sep = "_")) %>% 
+  select(pair, trial, Target.item, RT) %>% 
+  rename(target = Target.item,
+         duration = RT)
+
+df_trial_info = left_join(df_trial_info, df_speech_trial, by = c("pair", "trial"))
+
+write_csv(df_trial_info, "data/trial_duration.csv")
+```
+
+
+## Preprocessing of trial information from ELAN annotations
+```{r}
+df_trial_info = read_tsv("data/trial_info.txt", col_types = c(trial = "c")) %>% 
+  mutate(trial = str_replace_all(trial, "[.]", "_"),
+         pair = str_sub(File, 1, 6),
+         target = as.integer(target)) %>% 
+  rename(begin = "Begin Time - msec",
+         end = "End Time - msec",
+         duration_ms = "Duration - msec") %>% 
+  select(pair, round, trial, begin, end, duration_ms, director, accuracy, target)
+
+# remove the second entry of trial 1_1 for pair 08
+df_trial_info = df_trial_info %>% distinct(pair, trial, .keep_all = TRUE)
+
+df_trial_duration = read_csv("data/trial_duration.csv")
+df_trial_info = left_join(df_trial_info, df_trial_duration, by = c("pair", "trial", "target"))
+
+# export the trial information
+for (folder in all_data_dirs) {
+  write_csv(df_trial_info, paste0(folder, "trial_info_elan.csv"))
+}
+
+
+### descriptive statistics
+total_words = sum(df_trial_info$num_words_AB)
+total_tokens = sum(df_trial_info$num_tokens_AB)
+total_content_words = sum(df_trial_info$num_content_words_AB)
+
+print(paste("Total number of words:", total_words))
+print(paste("Total number of tokens:", total_tokens))
+print(paste("Total number of content words:", total_content_words))
+```
+
+The total number of words in the speech data is `r total_words`. The total number of tokens is `r total_tokens`. The total number of content words is `r total_content_words`.
+
+## Count number of gestures
+```{r}
+df_gest = read_tsv("data/elan_annotation_gesture_type.txt")
+
+# keep "gesture" rows only
+df_gest = df_gest %>% filter(A_LH_gesture == "gesture" | A_RH_gesture == "gesture" | 
+                               B_LH_gesture == "gesture" | B_RH_gesture == "gesture")
+df_gest$iconic = with(df_gest,
+                      ifelse(A_LH_gesture_type == "iconic" | A_RH_gesture_type == "iconic" | 
+                                    B_LH_gesture_type == "iconic" | B_RH_gesture_type == "iconic", 1, 0))
+df_gest_iconic = df_gest %>% filter(iconic == 1)
+```
+
+
+
+## Preprocessing of gesture data
+### Load data
+```{r, warning=FALSE}
+df_full <- read.csv("data/elan_annotation_clean.csv", stringsAsFactors = TRUE)
+df_gest_align <- read.csv("data/gestural_alignment.csv", stringsAsFactors = TRUE)
+
+chr_cols_full = c("A_speech", "A_speech_eng", "B_speech", "B_speech_eng")
+chr_cols_gesture = c("A_speech_1", "A_speech_eng_1", "B_speech_1", "B_speech_eng_1",
+                     "A_speech_2", "A_speech_eng_2", "B_speech_2", "B_speech_eng_2")
+
+fct_cols_full = c("trial", "target")
+fct_cols_gesture = c("trial_1", "target_1", "trial_2", "target_2")
+
+df_full %>% mutate(across(chr_cols_full, as.character),
+                  across(fct_cols_full, as.factor))
+df_gest_align %>% mutate(across(chr_cols_gesture, as.character),
+                     across(fct_cols_gesture, as.factor))
+
+df_full = tibble(df_full)
+df_gest_align = tibble(df_gest_align)
+```
+
+### Inspection of data
+```{r, warning=FALSE}
+### Number of pairs
+pair_full = unique(df_full$pair)
+pair_gest_align = unique(df_gest_align$pair)
+
+length(pair_gest_align)
+
+missing_pairs = pair_full[!(pair_full %in% pair_gest_align)]
+missing_pairs
+
+
+### Number of iconic gestures for each speaker
+df_full$speaker = with(df_full,
+                       ifelse(!A_gesture_referent == "", "A",
+                              ifelse(!B_gesture_referent == "", "B", NA)))
+
+df_full$speaker = as.factor(df_full$speaker)
+
+iconic_by_speaker = df_full %>% 
+  group_by(pair, speaker) %>% 
+  summarize(count = n()) %>% 
+  complete(speaker, fill = list(count = 0)) %>% 
+  ungroup()
+
+iconic_by_speaker
+```
+<!-- pair 10, 18, and 21 have no gestural alignment. -->
+pair 10, and 18 have no gestural alignment.
+pair10 A and pair18 A produced no gesture. pair21 A produced only 1 iconic gesture. <-- Confirmed with videos.
+
+### Final preprocessing
+```{r}
+df_full = df_full %>% 
+  mutate(participant = as.factor(paste(pair, speaker, sep = "_")))
+
+df_gest_align = df_gest_align %>% 
+  mutate(participant_2 = as.factor(paste(pair, speaker_2, sep = "_")))
+```
+
+#### Export as csv
+```{r}
+for (folder in gest_data_dirs) {
+  write_csv(df_full, paste0(folder, "all_icon_gestures.csv"))
+  write_csv(df_gest_align, paste0(folder, "gest_alignment.csv"))
+}
+```
+
